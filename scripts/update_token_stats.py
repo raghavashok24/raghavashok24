@@ -47,37 +47,116 @@ def usage_from_ccusage():
     return days
 
 
+# transcript stores that ccusage does not read, as (folder, marker) pairs.
+# a .jsonl file below the folder counts when its path contains the marker.
+#   - cowork (claude desktop) keeps one set of transcripts per session, in
+#     local-agent-mode-sessions/<account>/<org>/local_<id>/.claude/projects/.
+#     the marker leaves out its audit.jsonl, a second copy of the same requests.
+#   - imported-transcripts is a drop folder: any claude code transcript copied
+#     into it from somewhere else (another computer, say) is counted.
+EXTRA_STORES = (
+    ("~/Library/Application Support/Claude/local-agent-mode-sessions",
+     os.sep + os.path.join(".claude", "projects")),
+    ("~/.claude/imported-transcripts", ""),
+)
+
+
+def tally(files, days, seen):
+    """add the token usage in these JSONL transcripts to `days`."""
+    for fp in files:
+        try:
+            fh = open(fp, errors="ignore")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                msg = rec.get("message") or {}
+                u = msg.get("usage")
+                if not isinstance(u, dict):
+                    continue
+                mid = msg.get("id") or rec.get("requestId") or rec.get("uuid")
+                if mid:
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                date = str(rec.get("timestamp") or "")[:10] or "unknown"
+                tot = sum(int(u.get(k) or 0) for k in (
+                    "input_tokens", "output_tokens",
+                    "cache_creation_input_tokens", "cache_read_input_tokens"))
+                days[date] = days.get(date, 0) + tot
+
+
 def usage_from_logs():
     """fallback: parse claude code's local JSONL transcripts directly."""
     days, seen = {}, set()
     for base in ("~/.claude/projects", "~/.config/claude/projects"):
-        for fp in glob.glob(os.path.expanduser(base + "/**/*.jsonl"), recursive=True):
-            try:
-                fh = open(fp, errors="ignore")
-            except OSError:
-                continue
-            with fh:
-                for line in fh:
-                    try:
-                        rec = json.loads(line)
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                    msg = rec.get("message") or {}
-                    u = msg.get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    mid = msg.get("id") or rec.get("requestId") or rec.get("uuid")
-                    if mid:
-                        if mid in seen:
-                            continue
-                        seen.add(mid)
-                    date = str(rec.get("timestamp") or "")[:10] or "unknown"
-                    tot = sum(int(u.get(k) or 0) for k in (
-                        "input_tokens", "output_tokens",
-                        "cache_creation_input_tokens", "cache_read_input_tokens"))
-                    days[date] = days.get(date, 0) + tot
+        tally(glob.glob(os.path.expanduser(base + "/**/*.jsonl"), recursive=True),
+              days, seen)
     if not days:
         raise RuntimeError("no local claude code logs found")
+    return days
+
+
+def usage_from_extra_stores():
+    """tokens from the stores in EXTRA_STORES (cowork, imported transcripts).
+
+    walks with os.walk because glob's ** skips the hidden .claude folders
+    cowork keeps its transcripts in.
+    """
+    days, seen = {}, set()
+    for store, marker in EXTRA_STORES:
+        files = []
+        for root, _dirs, names in os.walk(os.path.expanduser(store)):
+            if marker not in root:
+                continue
+            files += [os.path.join(root, n) for n in names if n.endswith(".jsonl")]
+        tally(files, days, seen)
+    return days
+
+
+# cloud sessions (claude code on the web) keep no transcripts on this mac.
+# each one was asked to report its own usage, and the answers are saved in
+# this local ledger. it lives outside the repo because it holds session titles
+# and private repo names. the numbers are snapshots: they only change when the
+# ledger is refreshed.
+CLOUD_LEDGER = "~/.claude/cloud-session-usage.json"
+
+
+def usage_from_cloud_ledger():
+    """tokens from the cloud sessions in CLOUD_LEDGER, by day.
+
+    a session has two counts: the session service's own counter ("platform")
+    and a count of the transcript in the session's container. either can be
+    short (a replaced container loses old transcript, and the platform counter
+    reads low for some sessions), so the larger one is used. it is spread over
+    the days in the session's transcript, in proportion to them.
+    """
+    try:
+        with open(os.path.expanduser(CLOUD_LEDGER)) as fh:
+            sessions = json.load(fh).get("sessions", {})
+    except (OSError, ValueError):
+        return {}
+    days = {}
+    for s in sessions.values():
+        p = s.get("platform") or {}
+        platform = sum(int(p.get(k) or 0)
+                       for k in ("input", "output", "cache_read", "cache_write"))
+        by_day = sorted((d, int(v)) for d, v in
+                        (s.get("transcript_days") or {}).items() if v)
+        transcript = sum(v for _, v in by_day)
+        total = max(platform, transcript)
+        if not total:
+            continue
+        if not by_day:
+            by_day, transcript = [(s.get("created") or "unknown", 1)], 1
+        shares = [total * v // transcript for _, v in by_day]
+        shares[-1] += total - sum(shares)
+        for (date, _), share in zip(by_day, shares):
+            days[date] = days.get(date, 0) + share
     return days
 
 
@@ -131,10 +210,17 @@ def main():
         print(f"ccusage unavailable ({e}); scanning local logs", file=sys.stderr)
         days = usage_from_logs()
         source = "local logs"
+    extra = usage_from_extra_stores()
+    cloud = usage_from_cloud_ledger()
+    for more in (extra, cloud):
+        for date, tokens in more.items():
+            days[date] = days.get(date, 0) + tokens
     total = sum(days.values())
     today = datetime.date.today().isoformat()
     update_readme(build_block(total, days, today))
-    print(f"{total:,} tokens across {len(days)} days (source: {source})")
+    print(f"{total:,} tokens across {len(days)} days (source: {source}; "
+          f"{sum(extra.values()):,} from cowork and imported transcripts, "
+          f"{sum(cloud.values()):,} from the cloud session ledger)")
     if "--no-git" not in sys.argv:
         git_sync(total, today)
 
