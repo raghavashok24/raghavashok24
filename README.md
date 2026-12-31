@@ -13,7 +13,7 @@ if you are interested in my journey to becoming a tokenmaxxer:
 <!-- TOKENS:START -->
 | total tokens used | days tracked | daily average | peak day | last updated |
 |---|---|---|---|---|
-| 8,037,600,641 | 84 | 95.7m | 1.24b (2026-11-30) | 2026-12-29 |
+| 8,049,767,248 | 84 | 95.8m | 1.24b (2026-11-30) | 2026-12-30 |
 <!-- TOKENS:END -->
 
 <sub>updated daily by [`scripts/update_token_stats.py`](scripts/update_token_stats.py), which tallies my lifetime claude code token usage.</sub>
